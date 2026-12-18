@@ -15,6 +15,11 @@ inputs:
     description: "Version of the artifact."
     required: true
 
+  rl-wrapper-image:
+    description: "Repository and tag of the rl-wrapper image in the ProdSec ECR registry."
+    required: false
+    default: "rl-wrapper-image:latest"
+
   RLSECURE_LICENSE:
     description: "License key for ReversingLabs scanner."
     required: true
@@ -27,25 +32,25 @@ inputs:
     description: "Used to submit scan event telemetry."
     required: true
 
-  SIGNAL_HANDLER_DOMAIN:
-    description: "Domain for the signal handler endpoint."
-    required: true
-
   PRODSEC_TOOLS_ARN:
     description: "ARN for ProdSec tools AWS role."
     required: true
 
+  SIGNAL_HANDLER_DOMAIN:
+    description: "Deprecated, no longer used."
+    required: false
+
   PRODSEC_TOOLS_USER:
-    description: "User for ProdSec Python tools repo."
-    required: true
+    description: "Deprecated, no longer used."
+    required: false
 
   PRODSEC_TOOLS_TOKEN:
-    description: "Token for ProdSec Python tools repo."
-    required: true
+    description: "Deprecated, no longer used."
+    required: false
 
   PRODSEC_PYTHON_TOOLS_REPO:
-    description: "URL for ProdSec Python tools repo."
-    required: true
+    description: "Deprecated, no longer used."
+    required: false
 
 outputs:
   scan-status:
@@ -67,24 +72,12 @@ runs:
         PRODSEC_TOOLS_TOKEN: ${{ inputs.PRODSEC_TOOLS_TOKEN }}
         PRODSEC_PYTHON_TOOLS_REPO: ${{ inputs.PRODSEC_PYTHON_TOOLS_REPO }}
       run: |
-        echo "::add-mask::${RLSECURE_LICENSE}"
-        echo "::add-mask::${RLSECURE_SITE_KEY}"
-        echo "::add-mask::${SIGNAL_HANDLER_TOKEN}"
-        echo "::add-mask::${SIGNAL_HANDLER_DOMAIN}"
-        echo "::add-mask::${PRODSEC_TOOLS_ARN}"
-        echo "::add-mask::${PRODSEC_TOOLS_USER}"
-        echo "::add-mask::${PRODSEC_TOOLS_TOKEN}"
-        echo "::add-mask::${PRODSEC_PYTHON_TOOLS_REPO}"
-
-    - name: Set up Python
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 #v6.2.0
-      with:
-        python-version: "3.10"
-
-    - name: Install Python dependencies
-      shell: bash
-      run: |
-        pip install boto3>=1.34.159 requests>=2.32.3 rl-deploy>=2.2.3.0 pip-system-certs>=4.0
+        for v in RLSECURE_LICENSE RLSECURE_SITE_KEY SIGNAL_HANDLER_TOKEN SIGNAL_HANDLER_DOMAIN \
+                 PRODSEC_TOOLS_ARN PRODSEC_TOOLS_USER PRODSEC_TOOLS_TOKEN PRODSEC_PYTHON_TOOLS_REPO; do
+          if [ -n "${!v}" ]; then
+            echo "::add-mask::${!v}"
+          fi
+        done
 
     - name: Configure AWS credentials
       uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7 #v6.0.0
@@ -93,14 +86,19 @@ runs:
         aws-region: us-east-1
         mask-aws-account-id: true
 
-    - name: Install RL Wrapper
+    - name: Log in to Amazon ECR
+      id: ecr
+      uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 #v2.0.1
+
+    - name: Pull rl-wrapper image
       shell: bash
       env:
-        PRODSEC_TOOLS_USER: ${{ inputs.PRODSEC_TOOLS_USER }}
-        PRODSEC_TOOLS_TOKEN: ${{ inputs.PRODSEC_TOOLS_TOKEN }}
-        PRODSEC_PYTHON_TOOLS_REPO: ${{ inputs.PRODSEC_PYTHON_TOOLS_REPO }}
+        ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+        RL_WRAPPER_IMAGE: ${{ inputs.rl-wrapper-image }}
       run: |
-        pip install rl-wrapper>=2.0.1 --index-url "https://${PRODSEC_TOOLS_USER}:${PRODSEC_TOOLS_TOKEN}@${PRODSEC_PYTHON_TOOLS_REPO}"
+        echo "::add-mask::${ECR_REGISTRY}"
+        docker pull --quiet "${ECR_REGISTRY}/${RL_WRAPPER_IMAGE}" > /dev/null
+        echo "RL_WRAPPER_IMAGE_REF=${ECR_REGISTRY}/${RL_WRAPPER_IMAGE}" >> "$GITHUB_ENV"
 
     - name: Run RL Scanner
       id: scan
@@ -109,8 +107,8 @@ runs:
         RLSECURE_LICENSE: ${{ inputs.RLSECURE_LICENSE }}
         RLSECURE_SITE_KEY: ${{ inputs.RLSECURE_SITE_KEY }}
         SIGNAL_HANDLER_TOKEN: ${{ inputs.SIGNAL_HANDLER_TOKEN }}
-        ARTIFACT_PATH: ${{ inputs.artifact-path }}  
-        ARTIFACT_NAME: ${{ inputs.artifact-name}}
+        ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
         ARTIFACT_VERSION: ${{ inputs.version }}
         REPO_FULL: ${{ github.repository }}
         COMMIT_SHA: ${{ github.sha }}
@@ -121,31 +119,45 @@ runs:
           echo "scan-status=failed" >> $GITHUB_OUTPUT
           echo "exit-code=2" >> $GITHUB_OUTPUT
           echo "error-message=CI Workflow failed, Artifact not found: $ARTIFACT_PATH" >> $GITHUB_OUTPUT
-        else
-          ARTIFACT_SIZE=$(stat -c%s "$ARTIFACT_PATH" 2>/dev/null || echo "unknown")
-          echo "artifact-size=${ARTIFACT_SIZE}" >> $GITHUB_OUTPUT
+          exit 1
+        fi
 
-          set +e
-          rl-wrapper \
-            --artifact "$ARTIFACT_PATH" \
+        ARTIFACT_SIZE=$(stat -c%s "$ARTIFACT_PATH" 2>/dev/null || echo "unknown")
+        echo "artifact-size=${ARTIFACT_SIZE}" >> $GITHUB_OUTPUT
+
+        ARTIFACT_ABS=$(readlink -f "$ARTIFACT_PATH")
+        ARTIFACT_BASENAME=$(basename "$ARTIFACT_ABS")
+
+        set +e
+        docker run --rm \
+          -e RLSECURE_LICENSE \
+          -e RLSECURE_SITE_KEY \
+          -e SIGNAL_HANDLER_TOKEN \
+          -e AWS_ACCESS_KEY_ID \
+          -e AWS_SECRET_ACCESS_KEY \
+          -e AWS_SESSION_TOKEN \
+          -e AWS_REGION \
+          -e AWS_DEFAULT_REGION \
+          -e PYTHONUNBUFFERED \
+          -v "${ARTIFACT_ABS}:/scan/${ARTIFACT_BASENAME}:ro" \
+          "$RL_WRAPPER_IMAGE_REF" \
+            --artifact "/scan/${ARTIFACT_BASENAME}" \
             --name "$ARTIFACT_NAME" \
             --version "$ARTIFACT_VERSION" \
             --repository "$REPO_FULL" \
             --commit "$COMMIT_SHA" \
             --build-env "github_actions" \
             --suppress-output
-          EXIT_CODE=$?
-          set -e
+        EXIT_CODE=$?
+        set -e
 
-          # Check the outcome of the scanner
-          if [ $EXIT_CODE -ne 0 ]; then
-            echo "RL Scanner failed with exit code $EXIT_CODE."
-            echo "scan-status=failed" >> $GITHUB_OUTPUT
-            echo "exit-code=${EXIT_CODE}" >> $GITHUB_OUTPUT
-            echo "error-message=CI Workflow failed, rl-wrapper failed, artifact size: ${ARTIFACT_SIZE} bytes" >> $GITHUB_OUTPUT
-            exit 1
-          else
-            echo "RL Scanner passed."
-            echo "scan-status=success" >> $GITHUB_OUTPUT
-          fi
+        if [ $EXIT_CODE -ne 0 ]; then
+          echo "RL Scanner failed with exit code $EXIT_CODE."
+          echo "scan-status=failed" >> $GITHUB_OUTPUT
+          echo "exit-code=${EXIT_CODE}" >> $GITHUB_OUTPUT
+          echo "error-message=CI Workflow failed, rl-wrapper failed, artifact size: ${ARTIFACT_SIZE} bytes" >> $GITHUB_OUTPUT
+          exit 1
+        else
+          echo "RL Scanner passed."
+          echo "scan-status=success" >> $GITHUB_OUTPUT
         fi
